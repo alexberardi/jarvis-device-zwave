@@ -379,6 +379,7 @@ class ZWaveService:
                         node_id=node_id, cc=command_class,
                         prop=property_name, value=value,
                     )
+                    self._remember_set(node_id, command_class, endpoint, property_name, value)
                     return True, None
 
                 error_msg: str = resp.get("message") or str(resp)[:200]
@@ -396,6 +397,21 @@ class ZWaveService:
     # ------------------------------------------------------------------
     # Cache accessors
     # ------------------------------------------------------------------
+
+    def _remember_set(
+        self, node_id: int, command_class: int, endpoint: int, property_name: str, value: Any,
+    ) -> None:
+        """A set the driver accepted is the node's state until the next refresh (every 15 min),
+        so state reads right after a control show it instead of the old value."""
+        if property_name != "targetValue":
+            return
+        for val in _iter_values(self._nodes.get(node_id) or {}):
+            if (
+                val.get("commandClass") == command_class
+                and (val.get("endpoint") or 0) == endpoint
+                and val.get("property") in ("currentValue", "targetValue")
+            ):
+                val["value"] = value
 
     def get_node(self, node_id: int) -> dict[str, Any] | None:
         """Get cached node data by ID."""
