@@ -267,6 +267,26 @@ class ZWaveProtocol(IJarvisDeviceProtocol):
             IJarvisButton(button_text="Unlock", button_action="unlock", button_type="secondary", button_icon="lock-open-variant"),
         ]
 
+    async def watch_states(self):
+        """Each device whose state changes, as Z-Wave JS reports it (SDK 0.32.0): a chart records
+        the change at once instead of at the next 5-minute reading. Only a change to what
+        get_state shows counts."""
+        from .zwave_service import ZWaveService, classify_node
+
+        service: ZWaveService = ZWaveService()
+        seen: dict[int, dict[str, Any]] = {}
+        async for node_id in service.watch_node_events():
+            node: dict[str, Any] | None = service.get_node(node_id)
+            domain: str | None = classify_node(node) if node else None
+            if node is None or domain is None:
+                continue
+            shown: dict[str, Any] = _extract_state(node, domain)
+            if seen.get(node_id) == shown:
+                continue
+            seen[node_id] = shown
+            name: str = node.get("name") or node.get("label") or f"Node {node_id}"
+            yield f"{_slugify(name)}_{node_id}"
+
     async def discover(self, timeout: int = 5) -> list[DiscoveredDevice]:
         logger.info("Z-Wave discover() called", timeout=timeout)
 

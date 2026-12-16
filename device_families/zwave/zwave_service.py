@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 try:
     from jarvis_log_client import JarvisLogger
@@ -53,6 +53,11 @@ _SCHEMA_VERSION: int = 44
 
 # Max WebSocket message size (node state dumps can be large)
 _MAX_WS_SIZE: int = 10_000_000
+# watch_node_events: the first retry after a drop (doubling to the max), and how often an
+# unset URL is looked at again.
+_WATCH_RETRY_SECONDS: float = 5.0
+_WATCH_RETRY_MAX_SECONDS: float = 300.0
+_WATCH_UNCONFIGURED_SECONDS: float = 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -238,36 +243,7 @@ class ZWaveService:
                     max_schema=version_msg.get("maxSchemaVersion"),
                 )
 
-                # 2. Initialize with schema version
-                schema: int = min(
-                    _SCHEMA_VERSION,
-                    version_msg.get("maxSchemaVersion", _SCHEMA_VERSION),
-                )
-                init_id: str = self._next_msg_id()
-                logger.debug("Z-Wave sending initialize", schema_version=schema)
-                await ws.send(json.dumps({
-                    "messageId": init_id,
-                    "command": "initialize",
-                    "schemaVersion": schema,
-                }))
-                init_resp: dict[str, Any] = await self._recv_for(ws, init_id)
-                if not init_resp.get("success"):
-                    raise ValueError(f"Initialize failed: {init_resp.get('message', '')}")
-                logger.debug("Z-Wave initialize OK")
-
-                # 3. Start listening → full state dump
-                listen_id: str = self._next_msg_id()
-                logger.debug("Z-Wave sending start_listening")
-                await ws.send(json.dumps({
-                    "messageId": listen_id,
-                    "command": "start_listening",
-                }))
-                listen_resp: dict[str, Any] = await self._recv_for(ws, listen_id)
-                if not listen_resp.get("success"):
-                    raise ValueError(f"start_listening failed: {listen_resp.get('message', '')}")
-
-                state: dict[str, Any] = listen_resp.get("result", {}).get("state", {})
-                nodes_list: list[dict[str, Any]] = state.get("nodes", [])
+                nodes_list: list[dict[str, Any]] = await self._start_listening(ws, version_msg)
                 logger.info("Z-Wave state dump received", raw_node_count=len(nodes_list))
 
                 self._nodes = {}
@@ -300,6 +276,104 @@ class ZWaveService:
         except Exception as e:
             self._last_error = str(e)
             logger.error("Z-Wave fetch error", error=str(e), error_type=type(e).__name__)
+
+    async def _start_listening(self, ws: Any, version_msg: dict[str, Any]) -> list[dict[str, Any]]:
+        """initialize, then start_listening: the nodes' full state; events follow on ws."""
+        # 2. Initialize with schema version
+        schema: int = min(
+            _SCHEMA_VERSION,
+            version_msg.get("maxSchemaVersion", _SCHEMA_VERSION),
+        )
+        init_id: str = self._next_msg_id()
+        logger.debug("Z-Wave sending initialize", schema_version=schema)
+        await ws.send(json.dumps({
+            "messageId": init_id,
+            "command": "initialize",
+            "schemaVersion": schema,
+        }))
+        init_resp: dict[str, Any] = await self._recv_for(ws, init_id)
+        if not init_resp.get("success"):
+            raise ValueError(f"Initialize failed: {init_resp.get('message', '')}")
+        logger.debug("Z-Wave initialize OK")
+
+        # 3. Start listening → full state dump
+        listen_id: str = self._next_msg_id()
+        logger.debug("Z-Wave sending start_listening")
+        await ws.send(json.dumps({
+            "messageId": listen_id,
+            "command": "start_listening",
+        }))
+        listen_resp: dict[str, Any] = await self._recv_for(ws, listen_id)
+        if not listen_resp.get("success"):
+            raise ValueError(f"start_listening failed: {listen_resp.get('message', '')}")
+
+        state: dict[str, Any] = listen_resp.get("result", {}).get("state", {})
+        return state.get("nodes", [])
+
+    async def watch_node_events(self) -> AsyncIterator[int]:
+        """The id of each node whose cached values may have changed, for as long as it runs:
+        every node once on (re)connect, then each node a value or status event names, after
+        applying it to the cache. Reconnects after a drop with a growing delay and waits out an
+        unset URL; it never returns on its own (a watcher that keeps ending marks the package
+        failing)."""
+        import websockets
+
+        delay: float = _WATCH_RETRY_SECONDS
+        while True:
+            url: str | None = self._get_url()
+            if not url:
+                await asyncio.sleep(_WATCH_UNCONFIGURED_SECONDS)
+                continue
+            try:
+                async with websockets.connect(url, max_size=_MAX_WS_SIZE, close_timeout=5) as ws:
+                    version_msg: dict[str, Any] = json.loads(
+                        await asyncio.wait_for(ws.recv(), timeout=_WS_TIMEOUT_SECONDS)
+                    )
+                    nodes = await self._start_listening(ws, version_msg)
+                    self._nodes = {n["nodeId"]: n for n in nodes if n.get("nodeId") is not None}
+                    self._last_refresh = datetime.now(timezone.utc)
+                    logger.info("Z-Wave watching for changes", nodes=len(self._nodes))
+                    delay = _WATCH_RETRY_SECONDS
+                    for node_id in list(self._nodes):
+                        yield node_id
+                    while True:
+                        node_id = self._apply_event(json.loads(await ws.recv()))
+                        if node_id is not None:
+                            yield node_id
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("Z-Wave watch dropped", error=str(e), error_type=type(e).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WATCH_RETRY_MAX_SECONDS)
+
+    def _apply_event(self, msg: dict[str, Any]) -> int | None:
+        """Apply a node event to the cache; the node's id when it could change its state."""
+        if msg.get("type") != "event":
+            return None
+        ev: dict[str, Any] = msg.get("event") or {}
+        node: dict[str, Any] | None = self._nodes.get(ev.get("nodeId"))  # type: ignore[arg-type]
+        if ev.get("source") != "node" or node is None:
+            return None
+        kind: str = ev.get("event", "")
+        if kind == "value updated":
+            args: dict[str, Any] = ev.get("args") or {}
+            key = lambda v: (v.get("commandClass"), v.get("endpoint", 0) or 0, v.get("property"), v.get("propertyKey"))
+            values: Any = node.setdefault("values", [])
+            if isinstance(values, dict):
+                values = node["values"] = list(values.values())
+            for val in values:
+                if key(val) == key(args):
+                    val["value"] = args.get("newValue")
+                    break
+            else:
+                values.append({**{k: args.get(k) for k in ("commandClass", "endpoint", "property", "propertyKey")},
+                               "value": args.get("newValue")})
+            return ev["nodeId"]
+        if kind in ("dead", "alive", "sleep", "wake up"):
+            node["status"] = {"dead": "dead", "alive": "alive", "sleep": "asleep", "wake up": "awake"}[kind]
+            return ev["nodeId"]
+        return None
 
     async def set_value(
         self,
